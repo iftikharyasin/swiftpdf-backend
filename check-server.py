@@ -298,6 +298,16 @@ def main():
         "repair: Ghostscript is told to carry on past the damage",
         "-dPDFSTOPONERROR=false" in source,
     )
+    # Ghostscript exits non-zero on nearly every damaged file, recovered or
+    # not. Judging the fallback by its exit code threw away good recoveries.
+    check(
+        "repair: the Ghostscript fallback is judged by its output, not its exit code",
+        "_run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)\n    return os.path.exists(out)" in source,
+    )
+    check(
+        "repair: the recovered page count goes back to the page",
+        '"pages": _page_count(out)' in source,
+    )
     check("limits: the new endpoints have a size and a timeout", '"/api/repair": (' in source and '"/api/pdfa": (' in source)
     check("tasks: both new workers are registered", '"repair": task_repair' in source and '"pdfa": task_pdfa' in source)
     check("messages: unrepairable has wording of its own", '"unrepairable":' in source)

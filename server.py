@@ -2389,8 +2389,12 @@ def _repair_with_gs(job_dir: str, src: str, out: str) -> bool:
         f"-sOutputFile={out}",
         src,
     ]
-    if _run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir) != 0:
-        return False
+    # The exit code is deliberately ignored. Ghostscript reports a non-zero
+    # status on almost any damaged file, including the ones it recovers, so
+    # treating that as failure would throw away the recovery this fallback
+    # exists to produce. What counts is whether a readable PDF came out, and
+    # _page_count answers that by opening the result.
+    _run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)
     return os.path.exists(out) and os.path.getsize(out) > 0 and _page_count(out) > 0
 
 
@@ -2413,11 +2417,14 @@ def task_repair(job_dir: str, params: dict) -> dict:
     except Exception:
         pass
 
+    # The page count goes back with the result. A repair that recovered nine
+    # pages of twelve is a partial success, and only the person holding the
+    # original can tell, so they are given the number rather than a word.
     if _repair_with_qpdf(src, out):
-        return {"engine": "qpdf"}
+        return {"engine": "qpdf", "pages": _page_count(out)}
 
     if _repair_with_gs(job_dir, src, out):
-        return {"engine": "ghostscript"}
+        return {"engine": "ghostscript", "pages": _page_count(out)}
 
     # Neither engine could make a readable file out of it. This is a real
     # answer, not a server fault: the file is damaged past recovery.
@@ -3450,7 +3457,12 @@ def repair_pdf(file: UploadFile = File(...)):
         job.start(".pdf")
         result = job.run_worker("repair", {})
         engine = result.get("engine") or ""
-        headers = {"X-Optimax-Engine": engine} if engine else None
+        headers = {}
+        if engine:
+            headers["X-Optimax-Engine"] = engine
+        if result.get("pages"):
+            headers["X-Optimax-Notes"] = f"pages={result['pages']}"
+        headers = headers or None
         return job.file_response(
             "output.pdf",
             PDF_TYPE,
