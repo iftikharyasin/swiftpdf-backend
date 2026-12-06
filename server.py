@@ -2371,6 +2371,48 @@ def _repair_with_qpdf(src: str, out: str) -> bool:
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
+# Ghostscript answers a file it cannot read with one page holding
+# "q 0.1 0 0 0.1 0 0 cm Q": a scale matrix, nothing drawn, no fonts, no
+# images. It is a valid PDF with a page in it, so counting pages calls that
+# a repair. On 6 December a 295 KB damaged file came back as a 2.5 KB blank
+# page and the tool reported success. A blank page returned as a recovery is
+# worse than an honest failure, because the person stops looking.
+#
+# This asks whether the output draws anything. A page counts when it carries
+# real content, or when it names a font or an image, which is how a scanned
+# page looks: almost no content stream, one image XObject.
+MIN_CONTENT_BYTES = 512
+
+
+def _draws_something(path: str) -> bool:
+    import pikepdf
+
+    try:
+        with pikepdf.open(path) as pdf:
+            for page in pdf.pages:
+                resources = page.get("/Resources")
+                if resources is not None:
+                    for key in ("/XObject", "/Font"):
+                        try:
+                            entry = resources.get(key)
+                            if entry is not None and len(entry) > 0:
+                                return True
+                        except Exception:
+                            continue
+                try:
+                    contents = page.get("/Contents")
+                    if contents is None:
+                        continue
+                    parts = contents if isinstance(contents, pikepdf.Array) else [contents]
+                    if sum(len(part.read_bytes()) for part in parts) >= MIN_CONTENT_BYTES:
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        return False
+    return False
+
+
 def _repair_with_gs(job_dir: str, src: str, out: str) -> bool:
     cmd = [
         "gs",
@@ -2392,10 +2434,25 @@ def _repair_with_gs(job_dir: str, src: str, out: str) -> bool:
     # The exit code is deliberately ignored. Ghostscript reports a non-zero
     # status on almost any damaged file, including the ones it recovers, so
     # treating that as failure would throw away the recovery this fallback
-    # exists to produce. What counts is whether a readable PDF came out, and
-    # _page_count answers that by opening the result.
+    # exists to produce.
+    #
+    # What it is judged on instead is the output: a readable PDF that draws
+    # something. Both halves are needed. Page count alone passed a blank
+    # page; see the note above _draws_something.
     _run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)
-    return os.path.exists(out) and os.path.getsize(out) > 0 and _page_count(out) > 0
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        return False
+    if _page_count(out) <= 0:
+        return False
+    if not _draws_something(out):
+        # A blank result is not a repair. Remove it so nothing downstream
+        # mistakes the file on disk for a success.
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def task_repair(job_dir: str, params: dict) -> dict:
@@ -2420,6 +2477,9 @@ def task_repair(job_dir: str, params: dict) -> dict:
     # The page count goes back with the result. A repair that recovered nine
     # pages of twelve is a partial success, and only the person holding the
     # original can tell, so they are given the number rather than a word.
+    # The blankness check below applies to Ghostscript only. qpdf does not
+    # invent pages: it either reads the original objects or fails, so a
+    # genuinely blank document repaired by qpdf must still come back.
     if _repair_with_qpdf(src, out):
         return {"engine": "qpdf", "pages": _page_count(out)}
 

@@ -302,12 +302,43 @@ def main():
     # not. Judging the fallback by its exit code threw away good recoveries.
     check(
         "repair: the Ghostscript fallback is judged by its output, not its exit code",
-        "_run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)\n    return os.path.exists(out)" in source,
+        "_run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)\n    if not os.path.exists(out)" in source,
     )
     check(
         "repair: the recovered page count goes back to the page",
         '"pages": _page_count(out)' in source,
     )
+    # Ghostscript answers an unreadable file with one blank page. Counting
+    # pages called that a repair and shipped a 2.5 KB blank to a real user.
+    check(
+        "repair: a blank Ghostscript result is not called a repair",
+        "if not _draws_something(out):" in source,
+    )
+    check(
+        "repair: a blank result is not left on disk to be mistaken for one",
+        "os.remove(out)" in source,
+    )
+    check(
+        "repair: a scanned page still counts, so the check reads resources too",
+        'for key in ("/XObject", "/Font"):' in source,
+    )
+    # Read the qpdf function's own body rather than a slice of the file:
+    # _draws_something is defined between the two repair functions, so a
+    # slice picks up its definition and the check passes for the wrong
+    # reason. This is the AST again, for the same reason as the guard check.
+    qpdf_fn = next(
+        (n for n in ast.walk(ast.parse(source))
+         if isinstance(n, ast.FunctionDef) and n.name == "_repair_with_qpdf"),
+        None,
+    )
+    check("repair: the qpdf function was found", qpdf_fn is not None)
+    if qpdf_fn:
+        called = {n.id for n in ast.walk(qpdf_fn) if isinstance(n, ast.Name)}
+        check(
+            "repair: the blankness check is not applied to the qpdf path",
+            "_draws_something" not in called,
+            "a genuinely blank document repaired by qpdf must still come back",
+        )
     check("limits: the new endpoints have a size and a timeout", '"/api/repair": (' in source and '"/api/pdfa": (' in source)
     check("tasks: both new workers are registered", '"repair": task_repair' in source and '"pdfa": task_pdfa' in source)
     check("messages: unrepairable has wording of its own", '"unrepairable":' in source)
