@@ -275,7 +275,12 @@ def main():
     )
     check(
         "compress: a Ghostscript timeout does not fail the job",
-        "except ApiError:\n        # A timeout here is not a failed job" in source,
+        "except subprocess.TimeoutExpired:\n        return None" in source
+        and "if _run_gs(cmd, timeout, cwd=job_dir) != 0:" in source,
+    )
+    check(
+        "compress: a missing Ghostscript does not fail the job",
+        "except (OSError, ValueError):\n        # Ghostscript is not installed" in source,
     )
     check(
         "compress: dropped tagging is reported, never silent",
@@ -296,6 +301,75 @@ def main():
     check("limits: the new endpoints have a size and a timeout", '"/api/repair": (' in source and '"/api/pdfa": (' in source)
     check("tasks: both new workers are registered", '"repair": task_repair' in source and '"pdfa": task_pdfa' in source)
     check("messages: unrepairable has wording of its own", '"unrepairable":' in source)
+
+    # ---- Nothing a worker calls may live in the API half of this file ----
+    #
+    # Added 6 December, an hour after the Ghostscript work shipped and broke
+    # Compress on the live site.
+    #
+    # server.py is two programs in one file. A worker runs as its own process
+    # and exits at the `if __name__ == "__main__" ... --worker` guard, so
+    # every def and constant below that line simply does not exist in it.
+    # `_gs_subset_fonts` called `run_child`, which is defined 47 lines below
+    # the guard. Every compress raised NameError, the worker turned that into
+    # a generic 500, and the page said "We could not process your file".
+    #
+    # Nothing caught it. The checks above read the source as text, and the
+    # text was perfectly correct. The fault was in which half of the file the
+    # name lived in, which only the structure shows.
+    tree = ast.parse(source)
+    guard_line = None
+    for node in tree.body:
+        if isinstance(node, ast.If) and "--worker" in ast.dump(node.test):
+            guard_line = node.lineno
+            break
+    check("the worker guard is still findable", guard_line is not None)
+
+    if guard_line:
+        defined = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined[node.name] = node.lineno
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        defined[target.id] = node.lineno
+
+        bodies = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        # Every task in WORKER_TASKS, and everything those reach.
+        task_names = sorted(set(re.findall(r'"[a-z_]+":\s*(task_[a-z_]+)', source)))
+        check("the worker task list was found", len(task_names) >= 8, f"found {task_names}")
+
+        late_calls = []
+        seen = set()
+        stack = list(task_names)
+        while stack:
+            name = stack.pop()
+            if name in seen or name not in bodies:
+                continue
+            seen.add(name)
+            for sub in ast.walk(bodies[name]):
+                if not isinstance(sub, ast.Name) or not isinstance(sub.ctx, ast.Load):
+                    continue
+                where = defined.get(sub.id)
+                if where is None:
+                    continue
+                if where > guard_line:
+                    late_calls.append(f"{name} uses {sub.id}, defined at line {where}")
+                else:
+                    stack.append(sub.id)
+
+        check(
+            "no worker task reaches below the __main__ guard",
+            not late_calls,
+            "; ".join(sorted(set(late_calls))[:4]),
+        )
+        check("the walk actually reached the tasks", len(seen) >= 8, f"walked {len(seen)} functions")
 
     print()
     for line in failed:

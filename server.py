@@ -1268,6 +1268,49 @@ def _is_tagged(reader) -> bool:
         return False
 
 
+# run_child lives in the API process. A worker is a separate process that
+# exits at the __main__ guard further down, so nothing defined below that
+# guard exists here. Calling run_child from a worker raised NameError on
+# every compress, which the worker turned into a generic 500. This is the
+# worker's own runner, and it must stay above the guard.
+def _run_gs(cmd: list, timeout: float, cwd: str) -> int | None:
+    """Run Ghostscript in its own process group. None when it did not finish.
+
+    Output is discarded so file names and contents never reach the logs.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_gs_env(),
+        )
+    except (OSError, ValueError):
+        # Ghostscript is not installed in this image.
+        return None
+
+    try:
+        proc.communicate(timeout=max(1.0, timeout))
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        # Stop anything left behind in the group, finished or not.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _gs_env() -> dict:
+    env = dict(os.environ)
+    env.setdefault("OMP_THREAD_LIMIT", "1")
+    return env
+
+
 def _gs_subset_fonts(job_dir: str, src: str, dst: str, timeout: float) -> bool:
     """Rewrite src to dst with the fonts subset. True when dst is usable.
 
@@ -1295,15 +1338,9 @@ def _gs_subset_fonts(job_dir: str, src: str, dst: str, timeout: float) -> bool:
         f"-sOutputFile={dst}",
         src,
     ]
-    try:
-        code = run_child(cmd, timeout, cwd=job_dir)
-    except ApiError:
-        # A timeout here is not a failed job, only a pass that did not finish.
-        return False
-    except (OSError, ValueError):
-        # Ghostscript is not installed in this image.
-        return False
-    if code != 0:
+    # A timeout or a missing Ghostscript is not a failed job, only a pass
+    # that did not finish. The image pass result stands.
+    if _run_gs(cmd, timeout, cwd=job_dir) != 0:
         return False
     if not os.path.exists(dst) or os.path.getsize(dst) == 0:
         return False
@@ -2352,13 +2389,7 @@ def _repair_with_gs(job_dir: str, src: str, out: str) -> bool:
         f"-sOutputFile={out}",
         src,
     ]
-    try:
-        code = run_child(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)
-    except ApiError:
-        return False
-    except (OSError, ValueError):
-        return False
-    if code != 0:
+    if _run_gs(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir) != 0:
         return False
     return os.path.exists(out) and os.path.getsize(out) > 0 and _page_count(out) > 0
 
