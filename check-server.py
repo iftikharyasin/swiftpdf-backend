@@ -46,7 +46,10 @@ WANTED_FUNCS = {
     "excel_sheet_width_points",
     "_column_letter",
 }
-WANTED_PREFIXES = ("MAX_PREVIEW_", "EXTRACT_", "HANDOUT_", "EXCEL_", "CALC_", "SLIDE_RANGE_RE")
+WANTED_PREFIXES = (
+    "MAX_PREVIEW_", "EXTRACT_", "HANDOUT_", "EXCEL_", "CALC_", "SLIDE_RANGE_RE",
+    "PDFA_", "GS_COMPRESS_TIMEOUT", "REPAIR_GS_TIMEOUT",
+)
 WANTED_FUNCS |= {"office_flag"}
 
 passed = 0
@@ -230,6 +233,69 @@ def main():
         try_check("impress: notes pages", lambda: "ExportNotesPages" in ns["impress_filter"](content="notes"))
         try_check("impress: a range is passed through", lambda: '"1-2"' in ns["impress_filter"](slides="1-2"))
         try_check("impress: a bad range is dropped", lambda: "PageRange" not in ns["impress_filter"](slides="1;2"))
+
+    # ---- Ghostscript work, added 6 December ----
+    #
+    # The three tasks these belong to all touch the filesystem or spawn a
+    # child, so they are not loadable the way the pure functions above are.
+    # What can be checked without Docker is the shape of the decisions, and
+    # that is where the mistakes would be.
+    source = open(path, encoding="utf-8").read()
+
+    if "PDFA_LEVELS" in ns:
+        levels = ns["PDFA_LEVELS"]
+        check("pdfa: only the b levels are offered", set(levels) == {"pdfa-1b", "pdfa-2b", "pdfa-3b"})
+        check("pdfa: no a level sneaks in", not any(k.endswith("a") for k in levels))
+        check("pdfa: the default is one of them", ns["PDFA_DEFAULT"] in levels)
+        check(
+            "pdfa: an unknown conformance falls back rather than failing",
+            "PDFA_LEVELS.get(wanted, PDFA_LEVELS[PDFA_DEFAULT])" in source,
+        )
+
+    # The image pass makes careful decisions about transparency and CMYK.
+    # Ghostscript resampling on top of them would undo them, so every
+    # downsample switch must be off and JPEG streams must pass through.
+    for flag in (
+        "-dDownsampleColorImages=false",
+        "-dDownsampleGrayImages=false",
+        "-dDownsampleMonoImages=false",
+        "-dPassThroughJPEGImages=true",
+        "-dSubsetFonts=true",
+    ):
+        check(f"compress: Ghostscript is called with {flag}", flag in source)
+
+    check(
+        "compress: a form or signature skips the rewrite",
+        "_gs_unsafe_features(reader)" in source,
+    )
+    check(
+        "compress: a bigger or shorter result is thrown away",
+        "os.path.getsize(dst) >= os.path.getsize(src)" in source
+        and "before > 0 and after == before" in source,
+    )
+    check(
+        "compress: a Ghostscript timeout does not fail the job",
+        "except ApiError:\n        # A timeout here is not a failed job" in source,
+    )
+    check(
+        "compress: dropped tagging is reported, never silent",
+        'notes["tags_dropped"] = was_tagged' in source,
+    )
+    check(
+        "repair: qpdf is tried before Ghostscript",
+        source.index("_repair_with_qpdf(src, out)") < source.index("_repair_with_gs(job_dir, src, out)"),
+    )
+    check(
+        "repair: an encrypted file is sent to Unlock, not rebuilt",
+        "except pikepdf.PasswordError:" in source,
+    )
+    check(
+        "repair: Ghostscript is told to carry on past the damage",
+        "-dPDFSTOPONERROR=false" in source,
+    )
+    check("limits: the new endpoints have a size and a timeout", '"/api/repair": (' in source and '"/api/pdfa": (' in source)
+    check("tasks: both new workers are registered", '"repair": task_repair' in source and '"pdfa": task_pdfa' in source)
+    check("messages: unrepairable has wording of its own", '"unrepairable":' in source)
 
     print()
     for line in failed:

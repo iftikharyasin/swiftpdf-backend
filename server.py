@@ -196,6 +196,12 @@ TOOL_LIMITS = {
     # (TOOLS.md, merge-pdf). Combining pages is cheap CPU-wise, so the limit
     # is about memory and upload time, not processing time.
     "/api/merge": (80, 90),
+    # Repair PDF. qpdf rebuilds the cross reference table in memory and is
+    # fast; Ghostscript is the fallback and is the slow case this allows for.
+    "/api/repair": (30, 120),
+    # PDF to PDF/A. Ghostscript rewrites the whole file and embeds the colour
+    # profile, which is the same order of work as OCR without the OCR.
+    "/api/pdfa": (25, 180),
 }
 
 # Merge PDF's own caps, read by the frontend through /health so the page and
@@ -295,6 +301,7 @@ MESSAGES = {
     "bad_request": "Some required information is missing. Please try again.",
     "bad_language": "This OCR language is not available.",
     "too_many_files": "Too many files for one merge. Please merge in smaller batches.",
+    "unrepairable": "We could not rebuild this file. The damage goes further than a PDF reader can recover.",
     "generic": "We could not process your file. Please try again.",
 }
 
@@ -1204,6 +1211,109 @@ def _keep_as_is(img, stream) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Ghostscript: font subsetting for Compress, repair, and PDF/A
+# ---------------------------------------------------------------------------
+
+# Compress re-encodes images and nothing else, so a PDF that is mostly text
+# comes back the same size. A thesis measured on 5 December held 25,522
+# embedded glyphs and drew 80 of them, with no images at all, which is why
+# the tool appeared to do nothing on it. Subsetting the fonts is the fix, and
+# Ghostscript is the only thing in this image that can do it.
+#
+# The pass is optional and every step can fail without failing the job. If
+# Ghostscript is missing, times out, returns an error, or hands back a file
+# that is larger or has lost a page, the result of the image pass is kept.
+GS_COMPRESS_TIMEOUT = 75.0
+
+# Ghostscript rewrites the whole file. These are the things it does not carry
+# across, so a file holding one is left alone rather than quietly damaged.
+#
+#   AcroForm   fillable fields are flattened into their appearance streams
+#   XFA        the form definition is dropped
+#   signatures any signature is invalidated by the rewrite
+#
+# The structure tree is a fourth loss and is handled differently: Ghostscript
+# 10 discards it, which costs screen reader users their reading order, but
+# refusing every tagged PDF would refuse almost everything Word produces,
+# which is the case this pass exists for. So a tagged file is still subset
+# and the result says so, for the page to show.
+def _gs_unsafe_features(reader) -> bool:
+    """True when rewriting the file would lose something it carries."""
+    try:
+        root = reader.trailer["/Root"]
+    except Exception:
+        return True
+    try:
+        form = root.get("/AcroForm")
+    except Exception:
+        return True
+    if not form:
+        return False
+    try:
+        form = form.get_object()
+        if form.get("/XFA"):
+            return True
+        fields = form.get("/Fields") or []
+        return len(fields) > 0
+    except Exception:
+        # Unreadable form dictionary. Leave the file alone.
+        return True
+
+
+def _is_tagged(reader) -> bool:
+    try:
+        return bool(reader.trailer["/Root"].get("/StructTreeRoot"))
+    except Exception:
+        return False
+
+
+def _gs_subset_fonts(job_dir: str, src: str, dst: str, timeout: float) -> bool:
+    """Rewrite src to dst with the fonts subset. True when dst is usable.
+
+    Images are passed through untouched. The image pass above has already
+    made its own careful decisions about transparency and CMYK, and
+    Ghostscript resampling on top of that would undo them.
+    """
+    cmd = [
+        "gs",
+        "-q",
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        "-sDEVICE=pdfwrite",
+        "-dCompatibilityLevel=1.7",
+        "-dEmbedAllFonts=true",
+        "-dSubsetFonts=true",
+        "-dCompressFonts=true",
+        "-dDetectDuplicateImages=true",
+        "-dDownsampleColorImages=false",
+        "-dDownsampleGrayImages=false",
+        "-dDownsampleMonoImages=false",
+        "-dPassThroughJPEGImages=true",
+        "-dPassThroughJPXImages=true",
+        f"-sOutputFile={dst}",
+        src,
+    ]
+    try:
+        code = run_child(cmd, timeout, cwd=job_dir)
+    except ApiError:
+        # A timeout here is not a failed job, only a pass that did not finish.
+        return False
+    except (OSError, ValueError):
+        # Ghostscript is not installed in this image.
+        return False
+    if code != 0:
+        return False
+    if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        return False
+    if os.path.getsize(dst) >= os.path.getsize(src):
+        return False
+    # A rewrite that lost a page is a rewrite that went wrong.
+    before, after = _page_count(src), _page_count(dst)
+    return before > 0 and after == before
+
+
 def task_compress(job_dir: str, params: dict) -> dict:
     from PIL import Image
     from pypdf import PdfReader, PdfWriter
@@ -1252,12 +1362,32 @@ def task_compress(job_dir: str, params: dict) -> dict:
     with open(out, "wb") as handle:
         writer.write(handle)
 
+    # The font pass. Off when the page asks for it to be off, and skipped
+    # when the file holds something a rewrite would break.
+    notes = {}
+    wants_fonts = str(params.get("fonts", "1")).strip().lower() not in ("0", "false", "no", "off")
+    if wants_fonts and not _gs_unsafe_features(reader):
+        subset = os.path.join(job_dir, "subset.pdf")
+        if _gs_subset_fonts(job_dir, out, subset, GS_COMPRESS_TIMEOUT):
+            was_tagged = _is_tagged(reader)
+            os.replace(subset, out)
+            notes["fonts_subset"] = True
+            # Ghostscript 10 drops the structure tree. The page says so when
+            # this is true, because a reader that relied on it has lost it.
+            notes["tags_dropped"] = was_tagged
+        else:
+            try:
+                os.remove(subset)
+            except OSError:
+                pass
+
     # Same as before: never return a file larger than the original.
     if os.path.getsize(out) >= os.path.getsize(src):
         shutil.copyfile(src, out)
+        notes = {}
 
     _require_output(out)
-    return {}
+    return notes
 
 
 # The permission flags Protect PDF may send, in pikepdf's own names so the
@@ -2174,6 +2304,167 @@ def task_merge(job_dir: str, params: dict) -> dict:
     return {}
 
 
+# ---------------------------------------------------------------------------
+# Repair PDF
+# ---------------------------------------------------------------------------
+
+# Two engines, cheapest first.
+#
+# qpdf, which pikepdf carries, rebuilds a damaged cross reference table by
+# scanning the file for objects. That recovers the common case: a download
+# that was cut short, a file an editor saved badly, a broken xref. It works
+# on the object structure, so nothing is re-rendered and nothing is lost.
+#
+# Ghostscript is the fallback. It interprets the page content and writes a
+# new file from what it understood, which recovers files qpdf cannot parse
+# at all, at the cost of a full rewrite. It is second for that reason.
+REPAIR_GS_TIMEOUT = 90.0
+
+
+def _repair_with_qpdf(src: str, out: str) -> bool:
+    import pikepdf
+
+    try:
+        with pikepdf.open(src, allow_overwriting_input=False) as pdf:
+            if len(pdf.pages) == 0:
+                return False
+            pdf.save(out, linearize=False)
+    except Exception:
+        return False
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+def _repair_with_gs(job_dir: str, src: str, out: str) -> bool:
+    cmd = [
+        "gs",
+        "-q",
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        # Keep going past the damage rather than stopping at the first
+        # unreadable object. This is the whole point of the fallback.
+        "-dPDFSTOPONERROR=false",
+        "-sDEVICE=pdfwrite",
+        "-dCompatibilityLevel=1.7",
+        "-dEmbedAllFonts=true",
+        "-dSubsetFonts=true",
+        "-dPassThroughJPEGImages=true",
+        f"-sOutputFile={out}",
+        src,
+    ]
+    try:
+        code = run_child(cmd, REPAIR_GS_TIMEOUT, cwd=job_dir)
+    except ApiError:
+        return False
+    except (OSError, ValueError):
+        return False
+    if code != 0:
+        return False
+    return os.path.exists(out) and os.path.getsize(out) > 0 and _page_count(out) > 0
+
+
+def task_repair(job_dir: str, params: dict) -> dict:
+    """Rebuild a damaged PDF. Says which engine managed it."""
+    src = os.path.join(job_dir, "input.pdf")
+    out = os.path.join(job_dir, "output.pdf")
+
+    # An encrypted file is not damaged, and neither engine should be asked to
+    # strip the encryption. Unlock PDF is the tool for that. Every other way
+    # this open can fail is the damage we are here to repair, so it is
+    # swallowed and the engines below get their turn.
+    import pikepdf
+
+    try:
+        with pikepdf.open(src, allow_overwriting_input=False):
+            pass
+    except pikepdf.PasswordError:
+        raise ApiError(403, "encrypted")
+    except Exception:
+        pass
+
+    if _repair_with_qpdf(src, out):
+        return {"engine": "qpdf"}
+
+    if _repair_with_gs(job_dir, src, out):
+        return {"engine": "ghostscript"}
+
+    # Neither engine could make a readable file out of it. This is a real
+    # answer, not a server fault: the file is damaged past recovery.
+    raise ApiError(422, "unrepairable")
+
+
+# ---------------------------------------------------------------------------
+# PDF to PDF/A
+# ---------------------------------------------------------------------------
+
+# The conformance levels this server can honestly produce. The a levels
+# (pdfa-1a, 2a, 3a) are deliberately absent: they require a tagged structure
+# tree, and Ghostscript, which does the conversion, discards the structure
+# tree rather than building one. Offering them would mean handing back a file
+# that claims a conformance it does not meet.
+PDFA_LEVELS = {
+    "pdfa-1b": "pdfa-1",
+    "pdfa-2b": "pdfa-2",
+    "pdfa-3b": "pdfa-3",
+}
+PDFA_DEFAULT = "pdfa-2b"
+
+
+def task_pdfa(job_dir: str, params: dict) -> dict:
+    """Convert to PDF/A through OCRmyPDF, with the OCR switched off.
+
+    OCRmyPDF already produces PDF/A for the OCR tool on this server, colour
+    profile and metadata included, and has done since 21 November. Reusing it
+    means the archive path is the one that is already exercised daily, rather
+    than a second hand rolled Ghostscript invocation that would drift from it.
+    """
+    import ocrmypdf
+
+    src = os.path.join(job_dir, "input.pdf")
+    out = os.path.join(job_dir, "output.pdf")
+
+    wanted = str(params.get("conformance") or PDFA_DEFAULT).strip().lower()
+    output_type = PDFA_LEVELS.get(wanted, PDFA_LEVELS[PDFA_DEFAULT])
+
+    tagged = False
+    try:
+        from pypdf import PdfReader
+
+        tagged = _is_tagged(PdfReader(src, strict=False))
+    except Exception:
+        tagged = False
+
+    base = {
+        "output_type": output_type,
+        "progress_bar": False,
+        # Pages that already hold text are left as they are. Without this,
+        # OCRmyPDF refuses a file that has text rather than converting it.
+        "skip_text": True,
+    }
+
+    # Switch the OCR off. The option that does this was renamed between
+    # OCRmyPDF versions and this requirements file does not pin the version,
+    # so both spellings are tried, the same way task_pdf_to_word copes with
+    # pdf2docx builds. The empty third attempt is the floor: a build that
+    # knows neither spelling still converts to PDF/A correctly, only slower,
+    # because it will OCR the pages that hold no text. A correct file late is
+    # better than an error.
+    for extra in ({"tesseract_timeout": 0}, {"ocr_engine": "none"}, {}):
+        try:
+            ocrmypdf.ocr(src, out, **base, **extra)
+            break
+        except TypeError:
+            # This build does not know that argument. Try the next spelling.
+            continue
+        except Exception as exc:
+            raise _ocrmypdf_error_to_api(exc, 403)
+    else:
+        raise ApiError(500, "generic")
+
+    _require_output(out)
+    return {"tags_dropped": tagged}
+
+
 WORKER_TASKS = {
     "pdf_to_word": task_pdf_to_word,
     "compress": task_compress,
@@ -2185,6 +2476,8 @@ WORKER_TASKS = {
     "excel_prepare": task_excel_prepare,
     "ppt_handout": task_ppt_handout,
     "merge": task_merge,
+    "repair": task_repair,
+    "pdfa": task_pdfa,
 }
 
 
@@ -3099,11 +3392,55 @@ def word_to_pdf(file: UploadFile = File(...), pdfa: str = Form("")):
 
 
 @app.post("/api/compress")
-def compress_pdf(file: UploadFile = File(...), level: str = Form("medium")):
+def compress_pdf(
+    file: UploadFile = File(...),
+    level: str = Form("medium"),
+    fonts: str = Form("1"),
+):
     with Job("/api/compress", file) as job:
         job.start(".pdf")
-        job.run_worker("compress", {"level": level})
-        return job.file_response("output.pdf", PDF_TYPE, f"OptimaxPDF_Compressed_{job.base}.pdf")
+        result = job.run_worker("compress", {"level": level, "fonts": fonts})
+        # What the font pass actually did, for the page to show. A file with
+        # no fonts to subset, or one holding a form, comes back with nothing
+        # here, and the page says only what it can stand behind.
+        notes = [name for name in ("fonts_subset", "tags_dropped") if result.get(name)]
+        headers = {"X-Optimax-Notes": ",".join(notes)} if notes else None
+        return job.file_response(
+            "output.pdf",
+            PDF_TYPE,
+            f"OptimaxPDF_Compressed_{job.base}.pdf",
+            headers=headers,
+        )
+
+
+@app.post("/api/repair")
+def repair_pdf(file: UploadFile = File(...)):
+    with Job("/api/repair", file) as job:
+        job.start(".pdf")
+        result = job.run_worker("repair", {})
+        engine = result.get("engine") or ""
+        headers = {"X-Optimax-Engine": engine} if engine else None
+        return job.file_response(
+            "output.pdf",
+            PDF_TYPE,
+            f"OptimaxPDF_Repaired_{job.base}.pdf",
+            headers=headers,
+        )
+
+
+@app.post("/api/pdfa")
+def pdf_to_pdfa(file: UploadFile = File(...), conformance: str = Form("pdfa-2b")):
+    with Job("/api/pdfa", file) as job:
+        job.start(".pdf")
+        result = job.run_worker("pdfa", {"conformance": conformance})
+        notes = [name for name in ("tags_dropped",) if result.get(name)]
+        headers = {"X-Optimax-Notes": ",".join(notes)} if notes else None
+        return job.file_response(
+            "output.pdf",
+            PDF_TYPE,
+            f"OptimaxPDF_PDFA_{job.base}.pdf",
+            headers=headers,
+        )
 
 
 @app.post("/api/protect")
